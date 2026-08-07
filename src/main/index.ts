@@ -9,11 +9,12 @@ import debounce from 'lodash.debounce/index.js';
 import yargsParser from 'yargs-parser';
 import JSON5 from 'json5';
 import remote from '@electron/remote/main/index.js';
-import { stat } from 'node:fs/promises';
+import { stat, access, unlink } from 'node:fs/promises';
 import assert from 'node:assert';
 import timers from 'node:timers/promises';
 import { z } from 'zod';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, join, parse } from 'node:path';
 import electronUnhandled from 'electron-unhandled';
 import { fileTypeFromFile } from 'file-type';
 import type { Asyncify } from 'type-fest';
@@ -36,8 +37,8 @@ import * as i18nCommon from './i18nCommon.js';
 import './i18n.js';
 import type { ApiActionRequest } from '../common/types.js';
 import * as ffmpeg from './ffmpeg.js';
+import { runFfmpegWithProgress, downloadMediaUrl } from './ffmpeg.js';
 import * as compatPlayer from './compatPlayer.js';
-import { downloadMediaUrl } from './ffmpeg.js';
 import { hasDisabledNetworking, setDisableNetworking } from './networking.js';
 
 
@@ -60,6 +61,22 @@ if (isWindows) {
   app.setAppUserModelId(app.name);
 }
 
+// https://github.com/electron/electron/issues/3657
+// https://github.com/mifi/lossless-cut/issues/357
+// https://github.com/mifi/lossless-cut/issues/639
+// https://github.com/mifi/lossless-cut/issues/591
+function parseCliArgs(rawArgv = process.argv) {
+  const ignoreFirstArgs = process.defaultApp ? 2 : 1;
+  // production: First arg is the LosslessCut executable
+  // dev: First 2 args are electron and the index.js
+  const argsWithoutAppName = rawArgv.length > ignoreFirstArgs ? rawArgv.slice(ignoreFirstArgs) : [];
+
+  return yargsParser(argsWithoutAppName, {
+    boolean: ['disable-networking', 'auto-export'],
+    string: ['settings-json', 'config-dir', 'lossy-mode', 'export-dir', 'export-template', 'preset', 'fps', 'crf'],
+  });
+}
+
 let filesToOpen: string[] = [];
 
 // Keep a global reference of the window object, if you don't, the window will
@@ -69,6 +86,69 @@ let mainWindow: BrowserWindow | null;
 let askBeforeClose = false;
 let rendererReady = false;
 let newVersion: string | undefined;
+
+const argv = parseCliArgs();
+
+// Drag & drop quick export mode: open the file, export the whole thing losslessly
+// to the given folder with default settings, then quit. See docs/drag-export.md
+const autoExportMode = argv['autoExport'] === true;
+let autoExportTriggered = false;
+let autoExportStarted = false;
+let autoExportCompleteSeen = false;
+
+// ── Auto-export presets ─────────────────────────────────────────────────────
+// `copy` runs through the normal (lossless) GUI export pipeline. Everything
+// else runs directly in the main process with ffmpeg, which allows re-encoding
+// and fps changes (e.g. quick 24 fps exports for AI video reference).
+type AutoExportPreset =
+  | { mode: 'copy' }
+  | { mode: 'encode', encoder: string, crf: number, preset: string, fps?: number, scale?: number, suffix: string };
+
+const AUTO_EXPORT_PRESETS: Record<string, AutoExportPreset> = {
+  copy: { mode: 'copy' },
+  h264: { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', suffix: 'h264' },
+  'h264-24fps': { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', fps: 24, suffix: '24fps' },
+  'h264-720p-24fps': { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', fps: 24, scale: 720, suffix: '720p-24fps' },
+};
+
+function resolveAutoExportPreset(): AutoExportPreset | undefined {
+  const name = argv['preset'] != null ? String(argv['preset']) : 'copy';
+  const preset = AUTO_EXPORT_PRESETS[name];
+  if (preset == null) {
+    logger.error('Unknown --preset', name, 'available:', Object.keys(AUTO_EXPORT_PRESETS).join(', '));
+    return undefined;
+  }
+  if (preset.mode === 'copy' && (argv['fps'] != null || argv['crf'] != null)) {
+    logger.error('--fps/--crf require an encode preset (e.g. --preset h264-24fps)');
+    return undefined;
+  }
+  return preset;
+}
+
+async function runPresetExport(inputPath: string, outDir: string, preset: Extract<AutoExportPreset, { mode: 'encode' }>, fpsOverride?: number, crfOverride?: number) {
+  const parsedPath = parse(inputPath);
+  // Encode presets always output .mp4 (universal for AI reference / playback)
+  const outPath = join(outDir, `${parsedPath.name}-${preset.suffix}.mp4`);
+
+  const args = ['-y', '-i', inputPath, '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?', '-c:a', 'copy', '-c:s', 'copy'];
+  args.push('-c:v', preset.encoder, '-preset', preset.preset, '-crf', String(crfOverride ?? preset.crf), '-pix_fmt', 'yuv420p', '-movflags', '+faststart');
+  const fps = fpsOverride ?? preset.fps;
+  if (fps != null) args.push('-r', String(fps));
+  if (preset.scale != null) args.push('-vf', `scale=-2:${preset.scale}`);
+  args.push(outPath);
+
+  await runFfmpegWithProgress({ ffmpegArgs: args, duration: undefined, onProgress: () => undefined });
+  return outPath;
+}
+
+function sendOsNotification(options: NotificationConstructorOptions) {
+  if (!Notification.isSupported()) return;
+  const notification = new Notification(options);
+  // Note: For notifications on macOS, your application will need to be code-signed in order for notification events to emit correctly. This requirement stems from the underlying UNNotification API provided by Apple. Unsigned binaries will emit a `failed` event when notification APIs are called.
+  // https://www.electronjs.org/docs/latest/tutorial/notifications#macos
+  notification.on('failed', (_e, error) => logger.warn('Notification failed', error));
+  notification.show();
+}
 
 const openFiles = (paths: string[]) => mainWindow!.webContents.send('openFiles', paths);
 
@@ -98,6 +178,48 @@ const appEventEmitter = mitt<{ appEvent: AppEvent }>();
 
 ipcMain.on('appEvent', (_e, appEvent: AppEvent) => {
   appEventEmitter.emit('appEvent', appEvent);
+
+  if (!autoExportMode) return;
+
+  if (appEvent.eventName === 'export-start') {
+    autoExportStarted = true;
+    // Safety net: give up if the export takes too long to finish.
+    // Note: guard flags (autoExportStarted / autoExportCompleteSeen) make the
+    // watchdogs no-ops once the export finished, so they never race app.exit.
+    timers.setTimeout(30 * 60 * 1000).then(() => {
+      if (autoExportCompleteSeen) return;
+      logger.error('auto-export timed out (no export-complete within 30 min)');
+      app.exit(1);
+    });
+    return;
+  }
+
+  if (appEvent.eventName === 'export-complete') {
+    autoExportCompleteSeen = true;
+    const firstPath = appEvent.paths?.[0];
+    const ok = firstPath != null;
+    if (ok) {
+      logger.info('auto-export complete', appEvent.paths);
+      sendOsNotification({ title: appName, body: `${i18n.t('Export finished')}: ${firstPath}` });
+    } else {
+      logger.error('auto-export failed');
+      sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+    }
+    // Give the OS notification a moment to be delivered, then exit
+    timers.setTimeout(1500).then(() => app.exit(ok ? 0 : 1));
+  }
+});
+
+// Fallback: if the renderer's export call returned but no export-complete event
+// followed (e.g. a silent early-return inside the export pipeline), fail fast.
+ipcMain.on('auto-export-finished', () => {
+  if (!autoExportMode || autoExportCompleteSeen) return;
+  timers.setTimeout(5000).then(() => {
+    if (autoExportCompleteSeen) return;
+    logger.error('auto-export finished but no export-complete received');
+    sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+    app.exit(1);
+  });
 });
 
 async function onAwaitAppEvent(awaitEventName: string, signal: AbortSignal) {
@@ -155,6 +277,8 @@ function createWindow() {
   mainWindow = new BrowserWindow({
     ...savedBounds.options,
     darkTheme: true,
+    // In auto-export mode the window is never shown (silent drag & drop export)
+    show: !autoExportMode,
     webPreferences: {
       contextIsolation: false,
       nodeIntegration: true,
@@ -247,24 +371,6 @@ function openFilesEventually(paths: string[]) {
   else filesToOpen = paths;
 }
 
-// https://github.com/electron/electron/issues/3657
-// https://github.com/mifi/lossless-cut/issues/357
-// https://github.com/mifi/lossless-cut/issues/639
-// https://github.com/mifi/lossless-cut/issues/591
-function parseCliArgs(rawArgv = process.argv) {
-  const ignoreFirstArgs = process.defaultApp ? 2 : 1;
-  // production: First arg is the LosslessCut executable
-  // dev: First 2 args are electron and the index.js
-  const argsWithoutAppName = rawArgv.length > ignoreFirstArgs ? rawArgv.slice(ignoreFirstArgs) : [];
-
-  return yargsParser(argsWithoutAppName, {
-    boolean: ['disable-networking'],
-    string: ['settings-json', 'config-dir', 'lossy-mode'],
-  });
-}
-
-const argv = parseCliArgs();
-
 const lossyModeSchema = z.object({ videoEncoder: z.union([z.literal('libx264'), z.literal('libx265'), z.literal('libsvtav1')]) });
 // eslint-disable-next-line prefer-destructuring
 const lossyMode = argv['lossyMode'] ? lossyModeSchema.parse(JSON5.parse(argv['lossyMode'])) : undefined;
@@ -297,7 +403,7 @@ async function init() {
     const allowMultipleInstances = configStore.get('allowMultipleInstances');
     const language = configStore.get('language');
 
-    if (!allowMultipleInstances && !safeRequestSingleInstanceLock({ argv: process.argv })) {
+    if (!allowMultipleInstances && !autoExportMode && !safeRequestSingleInstanceLock({ argv: process.argv })) {
       logger.info('Found running instance, quitting');
       app.quit();
       return;
@@ -340,6 +446,21 @@ async function init() {
     ipcMain.on('renderer-ready', () => {
       rendererReady = true;
       if (filesToOpen.length > 0) openFiles(filesToOpen);
+
+      if (autoExportMode && filesToOpen.length > 0 && !autoExportTriggered) {
+        autoExportTriggered = true;
+        const exportDir = argv['exportDir'] != null ? String(argv['exportDir']) : dirname(filesToOpen[0]!);
+        logger.info('auto-export requested', { exportDir, template: argv['exportTemplate'] });
+        mainWindow!.webContents.send('autoExport', { dir: exportDir, template: argv['exportTemplate'] });
+
+        // Safety net: if the export hasn't started within 2 minutes, give up
+        timers.setTimeout(120000).then(() => {
+          if (!autoExportStarted) {
+            logger.error('auto-export timed out (export never started)');
+            app.exit(1);
+          }
+        });
+      }
     });
 
     // Mac OS open with LosslessCut
@@ -376,6 +497,82 @@ async function init() {
     logger.info('CLI arguments', argv);
     // Only if no files to open already (open-file might have already added some files)
     if (filesToOpen.length === 0) filesToOpen = argv._.map(String);
+
+    if (autoExportMode && filesToOpen.length === 0) {
+      logger.error('--auto-export requires at least one file path argument');
+      sendOsNotification({ title: appName, body: '--auto-export requires a file path argument' });
+      app.exit(1);
+      return;
+    }
+
+    if (autoExportMode && argv['exportDir'] != null) {
+      try {
+        await access(String(argv['exportDir']));
+      } catch {
+        logger.error('--export-dir does not exist or is not readable', argv['exportDir']);
+        sendOsNotification({ title: appName, body: `Export directory not found: ${argv['exportDir']}` });
+        app.exit(1);
+        return;
+      }
+    }
+
+    // ── Auto-export: encode presets run directly in the main process (no GUI window) ──
+    if (autoExportMode) {
+      const preset = resolveAutoExportPreset();
+      if (preset == null) {
+        sendOsNotification({ title: appName, body: `Unknown --preset. Available: ${Object.keys(AUTO_EXPORT_PRESETS).join(', ')}` });
+        app.exit(1);
+        return;
+      }
+
+      const fpsOverride = argv['fps'] != null ? Number(argv['fps']) : undefined;
+      const crfOverride = argv['crf'] != null ? Number(argv['crf']) : undefined;
+      if ((fpsOverride != null && !Number.isFinite(fpsOverride)) || (crfOverride != null && !Number.isFinite(crfOverride))) {
+        logger.error('--fps/--crf must be numbers');
+        sendOsNotification({ title: appName, body: '--fps/--crf must be numbers' });
+        app.exit(1);
+        return;
+      }
+
+      if (preset.mode === 'encode') {
+        const inputPath = filesToOpen[0]!;
+        try {
+          await access(inputPath);
+        } catch {
+          logger.error('input file not readable', inputPath);
+          sendOsNotification({ title: appName, body: `Cannot read input file: ${inputPath}` });
+          app.exit(1);
+          return;
+        }
+
+        const outDir = argv['exportDir'] != null ? String(argv['exportDir']) : dirname(inputPath);
+        let done = false;
+        // Watchdog: give up if the encode takes longer than 10 minutes
+        timers.setTimeout(10 * 60 * 1000).then(() => {
+          if (done) return;
+          logger.error('preset export timed out');
+          sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+          app.exit(1);
+        });
+
+        try {
+          const outPath = await runPresetExport(inputPath, outDir, preset, fpsOverride, crfOverride);
+          done = true;
+          logger.info('preset export complete', outPath);
+          sendOsNotification({ title: appName, body: `${i18n.t('Export finished')}: ${outPath}` });
+          timers.setTimeout(1500).then(() => app.exit(0));
+        } catch (err) {
+          done = true;
+          logger.error('preset export failed', err);
+          // Remove the partially written output file
+          const parsedPath = parse(inputPath);
+          unlink(join(outDir, `${parsedPath.name}-${preset.suffix}.mp4`)).catch(() => undefined);
+          sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+          timers.setTimeout(1500).then(() => app.exit(1));
+        }
+        return; // no window needed for preset exports
+      }
+    }
     const { settingsJson } = argv;
 
     setDisableNetworking(argv['disableNetworking']);
@@ -435,15 +632,6 @@ function quitApp() {
 }
 
 const setProgressBar = (v: number) => mainWindow?.setProgressBar(v);
-
-function sendOsNotification(options: NotificationConstructorOptions) {
-  if (!Notification.isSupported()) return;
-  const notification = new Notification(options);
-  // Note: For notifications on macOS, your application will need to be code-signed in order for notification events to emit correctly. This requirement stems from the underlying UNNotification API provided by Apple. Unsigned binaries will emit a `failed` event when notification APIs are called.
-  // https://www.electronjs.org/docs/latest/tutorial/notifications#macos
-  notification.on('failed', (_e, error) => logger.warn('Notification failed', error));
-  notification.show();
-}
 
 const remoteApi = {
   pathExists,

@@ -164,6 +164,10 @@ function App() {
   const [cacheBuster, setCacheBuster] = useState(0);
   const [currentFileExportCount, setCurrentFileExportCount] = useState(0);
 
+  // Drag & drop quick export (see --auto-export in src/main/index.ts):
+  // transient override of output dir + file name template, never persisted to settings
+  const [autoExportJob, setAutoExportJob] = useState<{ dir: string; template?: string }>();
+
   const { fileFormat, setFileFormat, detectedFileFormat, setDetectedFileFormat, isCustomFormatSelected } = useFileFormatState();
 
   // State per application launch
@@ -222,7 +226,7 @@ function App() {
     ffmpegSetCustomFfPath(customFfPath);
   }, [customFfPath]);
 
-  const cutFileTemplateOrDefault = cutFileTemplate ?? defaultCutFileTemplate;
+  const cutFileTemplateOrDefault = autoExportJob?.template ?? cutFileTemplate ?? defaultCutFileTemplate;
   const cutMergedFileTemplateOrDefault = cutMergedFileTemplate ?? defaultCutMergedFileTemplate;
   const mergedFileTemplateOrDefault = mergedFileTemplate ?? defaultMergedFileTemplate;
 
@@ -411,7 +415,7 @@ function App() {
 
   // const getSafeCutTime = useCallback((cutTime, next) => ffmpeg.getSafeCutTime(neighbouringFrames, cutTime, next), [neighbouringFrames]);
 
-  const outputDir = getOutDir(customOutDir, filePath);
+  const outputDir = autoExportJob?.dir ?? getOutDir(customOutDir, filePath);
 
   const increaseRotation = useCallback(() => {
     setRotation((r) => (r + 90) % 450);
@@ -593,7 +597,7 @@ function App() {
 
   const {
     concatFiles, html5ifyDummy, cutMultiple, concatCutSegments, html5ify, fixInvalidDuration, decimate, extractStreams, tryDeleteFiles,
-  } = useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate: encBitrate, appendFfmpegCommandLog, ffmpegHwaccel });
+  } = useFfmpegOperations({ filePath, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart, isEncoding, lossyMode, enableOverwriteOutput: autoExportJob != null ? true : enableOverwriteOutput, outputPlaybackRate, cutFromAdjustmentFrames, cutToAdjustmentFrames, appendLastCommandsLog, encCustomBitrate: encBitrate, appendFfmpegCommandLog, ffmpegHwaccel });
 
   const { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences } = useHtml5ify({
     filePath, hasVideo, hasAudio, workingRef, setWorking, ensureWritableOutDir, customOutDir, batchFiles, enableAutoHtml5ify, setProgress, html5ify, html5ifyDummy, withErrorHandling, showGenericDialog,
@@ -2421,6 +2425,75 @@ function App() {
       ipcRenderer.off('apiAction', tryApiAction);
     };
   }, [checkFileOpened, customOutDir, detectedFps, filePath, getFrameCount, getKeyboardAction, goToTimecodeDirect, handleError, importEdlFile, loadCutSegments, mainActions, promptDownloadMediaUrlWrapper, selectedSegments, toggleKeyboardShortcuts, tryExportEdlFile, userOpenFiles]);
+
+  // ── Drag & drop quick export (--auto-export, see src/main/index.ts) ──
+  // The main process sends an "autoExport" job; we wait until the file has
+  // finished loading, then run the normal export pipeline once (whole file,
+  // lossless copy, output to the given dir). The main process quits when it
+  // receives the export-complete event.
+  useEffect(() => {
+    const handler = (_e: unknown, job: { dir: string; template?: string }) => {
+      console.log('Auto export job', job);
+      setAutoExportJob(job);
+    };
+    ipcRenderer.on('autoExport', handler);
+    return () => {
+      ipcRenderer.off('autoExport', handler);
+    };
+  }, []);
+
+  const autoExportStartedRef = useRef(false);
+  useEffect(() => {
+    let disposed = false;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      disposed = true;
+      if (interval != null) clearInterval(interval);
+      if (timeout != null) clearTimeout(timeout);
+    };
+
+    if (autoExportJob == null || autoExportStartedRef.current) return cleanup;
+
+    const fail = () => {
+      if (disposed || autoExportStartedRef.current) return;
+      autoExportStartedRef.current = true;
+      // No paths => the main process treats this as a failed export and exits
+      emitEvent({ eventName: 'export-complete' });
+    };
+
+    const tryRun = async () => {
+      if (disposed || autoExportStartedRef.current) return;
+      // Note: workingRef is a boolean busy flag (see useLoading.ts)
+      if (workingRef.current || filePath == null || mainFileMeta == null) return;
+
+      autoExportStartedRef.current = true;
+      if (interval != null) clearInterval(interval);
+      if (timeout != null) clearTimeout(timeout);
+
+      try {
+        await onExportConfirm();
+      } catch (err) {
+        console.error('Auto export failed', err);
+        emitEvent({ eventName: 'export-complete' });
+      } finally {
+        // Tells the main process the export call has returned. If no
+        // export-complete follows shortly after, the main process treats it as
+        // a failure (covers silent early-returns inside onExportConfirm).
+        ipcRenderer.send('auto-export-finished');
+      }
+    };
+
+    interval = setInterval(() => {
+      tryRun().catch((err) => console.error('Auto export error', err));
+    }, 300);
+
+    // If the file hasn't finished loading within 2 minutes, give up
+    timeout = setTimeout(fail, 120000);
+
+    return cleanup;
+  }, [autoExportJob, filePath, mainFileMeta, workingRef, onExportConfirm]);
 
   const handleBatchFilesDrop = useCallback<DragEventHandler<HTMLDivElement>>(async (ev) => {
     ev.preventDefault();
