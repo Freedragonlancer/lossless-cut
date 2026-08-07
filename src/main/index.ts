@@ -9,12 +9,12 @@ import debounce from 'lodash.debounce/index.js';
 import yargsParser from 'yargs-parser';
 import JSON5 from 'json5';
 import remote from '@electron/remote/main/index.js';
-import { stat, access, unlink } from 'node:fs/promises';
+import { stat, access, mkdir } from 'node:fs/promises';
 import assert from 'node:assert';
 import timers from 'node:timers/promises';
 import { z } from 'zod';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { dirname, join, parse } from 'node:path';
+import { dirname } from 'node:path';
 import electronUnhandled from 'electron-unhandled';
 import { fileTypeFromFile } from 'file-type';
 import type { Asyncify } from 'type-fest';
@@ -37,7 +37,8 @@ import * as i18nCommon from './i18nCommon.js';
 import './i18n.js';
 import type { ApiActionRequest } from '../common/types.js';
 import * as ffmpeg from './ffmpeg.js';
-import { runFfmpegWithProgress, downloadMediaUrl } from './ffmpeg.js';
+import { downloadMediaUrl } from './ffmpeg.js';
+import { QUICK_EXPORT_PRESETS, resolveQuickExportPreset, runQuickExport } from './quickExport.js';
 import * as compatPlayer from './compatPlayer.js';
 import { hasDisabledNetworking, setDisableNetworking } from './networking.js';
 
@@ -95,51 +96,6 @@ const autoExportMode = argv['autoExport'] === true;
 let autoExportTriggered = false;
 let autoExportStarted = false;
 let autoExportCompleteSeen = false;
-
-// ── Auto-export presets ─────────────────────────────────────────────────────
-// `copy` runs through the normal (lossless) GUI export pipeline. Everything
-// else runs directly in the main process with ffmpeg, which allows re-encoding
-// and fps changes (e.g. quick 24 fps exports for AI video reference).
-type AutoExportPreset =
-  | { mode: 'copy' }
-  | { mode: 'encode', encoder: string, crf: number, preset: string, fps?: number, scale?: number, suffix: string };
-
-const AUTO_EXPORT_PRESETS: Record<string, AutoExportPreset> = {
-  copy: { mode: 'copy' },
-  h264: { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', suffix: 'h264' },
-  'h264-24fps': { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', fps: 24, suffix: '24fps' },
-  'h264-720p-24fps': { mode: 'encode', encoder: 'libx264', crf: 18, preset: 'fast', fps: 24, scale: 720, suffix: '720p-24fps' },
-};
-
-function resolveAutoExportPreset(): AutoExportPreset | undefined {
-  const name = argv['preset'] != null ? String(argv['preset']) : 'copy';
-  const preset = AUTO_EXPORT_PRESETS[name];
-  if (preset == null) {
-    logger.error('Unknown --preset', name, 'available:', Object.keys(AUTO_EXPORT_PRESETS).join(', '));
-    return undefined;
-  }
-  if (preset.mode === 'copy' && (argv['fps'] != null || argv['crf'] != null)) {
-    logger.error('--fps/--crf require an encode preset (e.g. --preset h264-24fps)');
-    return undefined;
-  }
-  return preset;
-}
-
-async function runPresetExport(inputPath: string, outDir: string, preset: Extract<AutoExportPreset, { mode: 'encode' }>, fpsOverride?: number, crfOverride?: number) {
-  const parsedPath = parse(inputPath);
-  // Encode presets always output .mp4 (universal for AI reference / playback)
-  const outPath = join(outDir, `${parsedPath.name}-${preset.suffix}.mp4`);
-
-  const args = ['-y', '-i', inputPath, '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?', '-c:a', 'copy', '-c:s', 'copy'];
-  args.push('-c:v', preset.encoder, '-preset', preset.preset, '-crf', String(crfOverride ?? preset.crf), '-pix_fmt', 'yuv420p', '-movflags', '+faststart');
-  const fps = fpsOverride ?? preset.fps;
-  if (fps != null) args.push('-r', String(fps));
-  if (preset.scale != null) args.push('-vf', `scale=-2:${preset.scale}`);
-  args.push(outPath);
-
-  await runFfmpegWithProgress({ ffmpegArgs: args, duration: undefined, onProgress: () => undefined });
-  return outPath;
-}
 
 function sendOsNotification(options: NotificationConstructorOptions) {
   if (!Notification.isSupported()) return;
@@ -507,10 +463,11 @@ async function init() {
 
     if (autoExportMode && argv['exportDir'] != null) {
       try {
-        await access(String(argv['exportDir']));
+        // Create the output dir if missing (AI/CLI callers often pass a new dir)
+        await mkdir(String(argv['exportDir']), { recursive: true });
       } catch {
-        logger.error('--export-dir does not exist or is not readable', argv['exportDir']);
-        sendOsNotification({ title: appName, body: `Export directory not found: ${argv['exportDir']}` });
+        logger.error('--export-dir is not writable', argv['exportDir']);
+        sendOsNotification({ title: appName, body: `Export directory not writable: ${argv['exportDir']}` });
         app.exit(1);
         return;
       }
@@ -518,9 +475,9 @@ async function init() {
 
     // ── Auto-export: encode presets run directly in the main process (no GUI window) ──
     if (autoExportMode) {
-      const preset = resolveAutoExportPreset();
+      const preset = resolveQuickExportPreset(argv['preset'] != null ? String(argv['preset']) : undefined);
       if (preset == null) {
-        sendOsNotification({ title: appName, body: `Unknown --preset. Available: ${Object.keys(AUTO_EXPORT_PRESETS).join(', ')}` });
+        sendOsNotification({ title: appName, body: `Unknown --preset. Available: ${Object.keys(QUICK_EXPORT_PRESETS).join(', ')}` });
         app.exit(1);
         return;
       }
@@ -556,7 +513,7 @@ async function init() {
         });
 
         try {
-          const outPath = await runPresetExport(inputPath, outDir, preset, fpsOverride, crfOverride);
+          const outPath = await runQuickExport(inputPath, outDir, preset, fpsOverride, crfOverride);
           done = true;
           logger.info('preset export complete', outPath);
           sendOsNotification({ title: appName, body: `${i18n.t('Export finished')}: ${outPath}` });
@@ -564,9 +521,6 @@ async function init() {
         } catch (err) {
           done = true;
           logger.error('preset export failed', err);
-          // Remove the partially written output file
-          const parsedPath = parse(inputPath);
-          unlink(join(outDir, `${parsedPath.name}-${preset.suffix}.mp4`)).catch(() => undefined);
           sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
           timers.setTimeout(1500).then(() => app.exit(1));
         }

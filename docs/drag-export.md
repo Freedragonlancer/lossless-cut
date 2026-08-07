@@ -1,4 +1,4 @@
-# 拖拽导出（Drag & Drop Quick Export）
+# 快速导出（Drag & Drop Quick Export）
 
 **定制功能**：把视频/音频文件直接拖到 Windows 文件夹里的一个 `.bat` 文件上，LosslessCut 自动以**无损复制**（不重新编码）方式把整个文件导出到该文件夹，完成后自动退出并弹出文件夹。
 
@@ -68,3 +68,71 @@ yarn start -- --auto-export --export-dir ./out-test ./some/video.mp4
 ## 获取 Windows 安装包
 
 在 GitHub 仓库 **Actions** 页找到 **Build LosslessCut (Windows)** workflow → `Run workflow`（或直接推送到 main 自动构建）→ 下载 `LosslessCut-win-x64` artifact（zip，解压即用），里面已包含 `拖拽导出.bat`。
+
+---
+
+# AI 接口（HTTP API + MCP）
+
+快速导出支持两种 AI 调用方式，方便 AI CLI（Codex / Claude Code / Hermes 等）直接调用。
+
+## 1. HTTP API
+
+启动 LosslessCut 时带 `--httpApi <port>`（GUI 或静默都行）：
+
+```bat
+LosslessCut.exe --httpApi 8080
+```
+
+然后调用（本机 127.0.0.1，仅限本机程序访问，浏览器跨域会被 403）：
+
+```bash
+curl -X POST http://127.0.0.1:8080/api/export \
+  -H 'Content-Type: application/json' \
+  -d '{"inputPath":"D:\\videos\\input.mp4","outputDir":"D:\\out","preset":"h264-24fps"}'
+```
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `inputPath` | string（必填） | 输入视频/音频文件路径 |
+| `outputDir` | string | 输出目录（缺省 = 输入文件目录，不存在自动创建） |
+| `preset` | string | `copy`（默认）/ `h264` / `h264-24fps` / `h264-720p-24fps` |
+| `fps` | number | 覆盖输出帧率（编码预设） |
+| `crf` | number | 覆盖画质，越小越清晰（编码预设，默认 18） |
+
+**响应**（同步，导出完成后返回，大文件需等待）：
+```json
+{ "ok": true, "outputPath": "D:\\out\\input-24fps.mp4" }        // 成功
+{ "ok": false, "error": "..." }                                  // 失败（400/500）
+```
+
+`--httpApi` 还能和 GUI 一起用：开着 LosslessCut 窗口的同时，AI 也能调用导出。
+
+## 2. MCP Server（推荐给 AI CLI）
+
+仓库自带零依赖 MCP server：`mcp/losslesscut_mcp.py`（Python 标准库，stdio JSON-RPC）。
+
+**工具**：`quick_export(input_path, output_dir?, preset?, fps?, crf?)` —— 参数同 HTTP API。
+
+**注册方式**：
+
+```bash
+# Claude Code
+claude mcp add losslesscut -- python3 /path/to/losslesscut_mcp.py
+
+# Hermes
+hermes mcp add losslesscut --command python3 --args /path/to/losslesscut_mcp.py
+```
+
+**执行模式**（MCP server 自动选择）：
+1. 设置环境变量 `LOSSLESSCUT_API_URL=http://127.0.0.1:8080` → 走 HTTP API（适合常驻实例，最快）
+2. 否则直接启动 LosslessCut 子进程（`--auto-export`），无需常驻服务；可执行文件查找顺序：`LOSSLESSCUT_EXE` 环境变量 → 脚本旁 → `/Applications` → PATH
+
+## 3. 快速导出内部实现
+
+| 模式 | 实现 | 输出命名 |
+| --- | --- | --- |
+| `copy`（CLI bat） | LosslessCut GUI 无损管线 | `原名-时间戳.原扩展名` |
+| `copy`（HTTP/MCP） | 主进程直接 `ffmpeg -c copy` | `原名-export.原扩展名` |
+| 编码预设（所有入口） | 主进程直接 ffmpeg 重编码 | `原名-{后缀}.mp4` |
+
+三种入口（bat / HTTP / MCP）共用同一套预设表和 ffmpeg 逻辑（`src/main/quickExport.ts`），行为一致。
