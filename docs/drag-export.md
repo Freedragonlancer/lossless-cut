@@ -131,8 +131,13 @@ hermes mcp add losslesscut --command python3 --args /path/to/losslesscut_mcp.py
 
 | 模式 | 实现 | 输出命名 |
 | --- | --- | --- |
-| `copy`（CLI bat） | LosslessCut GUI 无损管线 | `原名-时间戳.原扩展名` |
-| `copy`（HTTP/MCP） | 主进程直接 `ffmpeg -c copy` | `原名-export.原扩展名` |
-| 编码预设（所有入口） | 主进程直接 ffmpeg 重编码 | `原名-{后缀}.mp4` |
+| 全部预设（CLI / bat / HTTP / MCP） | 主进程直接调 ffmpeg（不弹窗口） | 见下表 |
 
-三种入口（bat / HTTP / MCP）共用同一套预设表和 ffmpeg 逻辑（`src/main/quickExport.ts`），行为一致。
+| 预设 | 输出 |
+| --- | --- |
+| `copy` | `原名-export.原扩展名`（`-c copy`） |
+| `h264` | `原名-h264.mp4` |
+| `h264-24fps` | `原名-24fps.mp4` |
+| `h264-720p-24fps` | `原名-720p-24fps.mp4` |
+
+三种入口（bat / HTTP / MCP）共用 `src/main/quickExport.ts`，行为一致。`--export-dir` 不存在时会自动创建。

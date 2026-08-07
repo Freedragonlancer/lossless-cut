@@ -1,43 +1,41 @@
 #!/usr/bin/env python3
-"""LosslessCut MCP server — expose the quick export feature to AI CLIs
-(Claude Code, Hermes, Cursor, ...) over the Model Context Protocol (stdio).
+"""LosslessCut MCP server — expose quick export to AI CLIs over MCP (stdio).
 
 Tools:
   quick_export(input_path, output_dir?, preset?, fps?, crf?)
     preset: copy | h264 | h264-24fps | h264-720p-24fps (default copy)
 
 Execution modes (in order of preference):
-  1. LOSSLESSCUT_API_URL set  -> calls the running LosslessCut HTTP API
-     (POST {url}/api/export). Start LosslessCut with: LosslessCut --httpApi 8080
-  2. otherwise                -> spawns the LosslessCut executable directly
-     (--auto-export --preset ...). Binary resolution: LOSSLESSCUT_EXE env var,
-     script-adjacent paths, /Applications, then PATH.
+  1. LOSSLESSCUT_API_URL set  -> POST {url}/api/export on a running instance
+     (start with: LosslessCut --httpApi 8080)
+  2. otherwise                -> spawn LosslessCut --auto-export ...
+     Binary: LOSSLESSCUT_EXE, script-adjacent paths, /Applications, PATH.
 
-Usage:
-  python3 mcp/losslesscut_mcp.py
-  # register in Claude Code:
-  claude mcp add losslesscut -- python3 /path/to/losslesscut_mcp.py
-  # register in Hermes:
-  hermes mcp add losslesscut -- python3 /path/to/losslesscut_mcp.py
+Supports both MCP Content-Length framing and newline-delimited JSON-RPC
+(for simple tests / some hosts).
 """
+
+from __future__ import annotations
 
 import json
 import os
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 
-PRESET_SUFFIX = {
-    "copy": None,
+PRESETS = {
+    "copy": "export",
     "h264": "h264",
     "h264-24fps": "24fps",
     "h264-720p-24fps": "720p-24fps",
 }
 
 SERVER_INFO = {
-    "protocolVersion": "2025-03-26",
+    "protocolVersion": "2024-11-05",
     "capabilities": {"tools": {}},
-    "serverInfo": {"name": "losslesscut", "version": "1.0.0"},
+    "serverInfo": {"name": "losslesscut", "version": "1.1.0"},
 }
 
 TOOLS = [
@@ -57,11 +55,11 @@ TOOLS = [
                 },
                 "output_dir": {
                     "type": "string",
-                    "description": "Output directory. Defaults to the input file's folder.",
+                    "description": "Output directory. Defaults to the input file's folder. Created if missing.",
                 },
                 "preset": {
                     "type": "string",
-                    "enum": ["copy", "h264", "h264-24fps", "h264-720p-24fps"],
+                    "enum": list(PRESETS.keys()),
                     "description": (
                         "copy: lossless (default). h264: re-encode, keep fps. "
                         "h264-24fps: re-encode + 24fps (AI reference). h264-720p-24fps: +720p."
@@ -82,8 +80,12 @@ TOOLS = [
 ]
 
 
-def find_losslesscut():
-    candidates = []
+def eprint(*args):
+    print(*args, file=sys.stderr, flush=True)
+
+
+def find_losslesscut() -> str | None:
+    candidates: list[str] = []
     env = os.environ.get("LOSSLESSCUT_EXE")
     if env:
         candidates.append(env)
@@ -99,77 +101,120 @@ def find_losslesscut():
         os.path.expanduser("~/Applications/LosslessCut.app/Contents/MacOS/LosslessCut"),
     ]
     for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
+        if not c:
+            continue
+        path = os.path.abspath(c)
+        if not os.path.isfile(path):
+            continue
+        # On Windows, X_OK is unreliable for .exe; isfile is enough.
+        if os.name != "nt" and not os.access(path, os.X_OK):
+            continue
+        return path
     return shutil.which("LosslessCut") or shutil.which("losslesscut")
 
 
-def guess_output(input_path, output_dir, preset):
-    d = output_dir or os.path.dirname(input_path)
-    base = os.path.splitext(os.path.basename(input_path))[0]
-    if preset == "copy" or not preset:
-        return os.path.join(d, base + "-export" + os.path.splitext(input_path)[1])
-    return os.path.join(d, base + "-" + PRESET_SUFFIX[preset] + ".mp4")
+def expected_output(input_path: str, output_dir: str | None, preset: str) -> str:
+    d = output_dir or os.path.dirname(os.path.abspath(input_path))
+    base, ext = os.path.splitext(os.path.basename(input_path))
+    suffix = PRESETS[preset]
+    if preset == "copy":
+        return os.path.join(d, f"{base}-{suffix}{ext or '.mp4'}")
+    return os.path.join(d, f"{base}-{suffix}.mp4")
 
 
-def latest_file(d):
-    try:
-        files = [os.path.join(d, f) for f in os.listdir(d)
-                 if os.path.isfile(os.path.join(d, f))]
-        if not files:
-            return None
-        return max(files, key=os.path.getmtime)
-    except OSError:
+def as_number(value) -> float | None:
+    if value is None or value == "":
         return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if value == value else None  # NaN check
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
 
 
-def quick_export(input_path, output_dir=None, preset=None, fps=None, crf=None):
-    if not input_path or not os.path.isfile(input_path):
+def quick_export(
+    input_path: str | None = None,
+    output_dir: str | None = None,
+    preset: str | None = None,
+    fps=None,
+    crf=None,
+    **_ignored,
+):
+    if not input_path or not isinstance(input_path, str):
+        return {"ok": False, "error": "input_path (string) is required"}
+    input_path = os.path.abspath(input_path)
+    if not os.path.isfile(input_path):
         return {"ok": False, "error": f"input file not found: {input_path}"}
+
     preset = preset or "copy"
-    if preset not in PRESET_SUFFIX:
-        return {"ok": False, "error": f"Unknown preset '{preset}'. Available: {', '.join(PRESET_SUFFIX)}"}
+    if preset not in PRESETS:
+        return {"ok": False, "error": f"Unknown preset '{preset}'. Available: {', '.join(PRESETS)}"}
+
+    fps_n = as_number(fps)
+    crf_n = as_number(crf)
+    if fps is not None and fps != "" and fps_n is None:
+        return {"ok": False, "error": "fps must be a number"}
+    if crf is not None and crf != "" and crf_n is None:
+        return {"ok": False, "error": "crf must be a number"}
+    if preset == "copy" and (fps_n is not None or crf_n is not None):
+        return {"ok": False, "error": "fps/crf require an encode preset (e.g. h264-24fps), not copy"}
+
+    out_dir = os.path.abspath(output_dir) if output_dir else os.path.dirname(input_path)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as e:
+        return {"ok": False, "error": f"cannot create output_dir: {e}"}
 
     api_url = os.environ.get("LOSSLESSCUT_API_URL")
     if api_url:
-        import urllib.error
-        import urllib.request
-        body = json.dumps({
+        body: dict = {
             "inputPath": input_path,
-            "outputDir": output_dir,
+            "outputDir": out_dir,
             "preset": preset,
-            "fps": fps,
-            "crf": crf,
-        }).encode("utf-8")
+        }
+        if fps_n is not None:
+            body["fps"] = fps_n
+        if crf_n is not None:
+            body["crf"] = crf_n
         req = urllib.request.Request(
             api_url.rstrip("/") + "/api/export",
-            data=body,
+            data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
+            method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=3600) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            return {"ok": False, "error": e.read().decode("utf-8", "replace")[:1000]}
+            raw = e.read().decode("utf-8", "replace")[:1000]
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            return {"ok": False, "error": raw or str(e)}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": f"HTTP API call failed: {e}"}
 
     exe = find_losslesscut()
     if not exe:
-        return {"ok": False, "error": (
-            "LosslessCut executable not found. Set LOSSLESSCUT_EXE, put the binary "
-            "next to this script, or install LosslessCut."
-        )}
+        return {
+            "ok": False,
+            "error": (
+                "LosslessCut executable not found. Set LOSSLESSCUT_EXE, put the binary "
+                "next to this script, or install LosslessCut."
+            ),
+        }
 
-    out_dir = output_dir or os.path.dirname(input_path)
-    before = latest_file(out_dir)
-    cmd = [exe, "--auto-export", "--disable-networking", "--preset", preset]
-    if output_dir:
-        cmd += ["--export-dir", output_dir]
-    if fps is not None:
-        cmd += ["--fps", str(fps)]
-    if crf is not None:
-        cmd += ["--crf", str(crf)]
+    cmd = [exe, "--auto-export", "--disable-networking", "--preset", preset, "--export-dir", out_dir]
+    if fps_n is not None:
+        cmd += ["--fps", str(fps_n)]
+    if crf_n is not None:
+        cmd += ["--crf", str(crf_n)]
     cmd.append(input_path)
 
     try:
@@ -183,56 +228,142 @@ def quick_export(input_path, output_dir=None, preset=None, fps=None, crf=None):
         tail = (proc.stderr or proc.stdout or "")[-1000:]
         return {"ok": False, "error": f"export failed (exit {proc.returncode}): {tail}"}
 
-    # CLI copy mode goes through the GUI pipeline with a timestamped name, so
-    # detect the newest file in the output dir instead of guessing.
-    after = latest_file(out_dir)
-    if preset != "copy" or not after or after == before:
-        return {"ok": True, "outputPath": guess_output(input_path, output_dir, preset)}
-    return {"ok": True, "outputPath": after}
+    out_path = expected_output(input_path, out_dir, preset)
+    if not os.path.isfile(out_path):
+        return {
+            "ok": False,
+            "error": f"export exited 0 but output missing: {out_path}",
+        }
+    return {"ok": True, "outputPath": out_path}
 
 
-def respond(msg_id, result):
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+# ── MCP stdio transport ──────────────────────────────────────────────────────
+
+_use_content_length = False
 
 
-def main():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        method = msg.get("method")
-        msg_id = msg.get("id")
+def write_message(payload: dict) -> None:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if _use_content_length:
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii"))
+        sys.stdout.buffer.write(data)
+    else:
+        # newline-delimited JSON-RPC (Hermes / simple hosts)
+        sys.stdout.buffer.write(data + b"\n")
+    sys.stdout.buffer.flush()
 
-        if method == "initialize":
-            respond(msg_id, SERVER_INFO)
-        elif method == "notifications/initialized":
-            continue
-        elif method == "ping":
-            respond(msg_id, {})
-        elif method == "tools/list":
-            respond(msg_id, {"tools": TOOLS})
-        elif method == "tools/call":
-            params = msg.get("params", {})
-            name = params.get("name")
-            args = params.get("arguments", {}) or {}
-            if name == "quick_export":
-                result = quick_export(**args)
-                respond(msg_id, {
+
+def read_message():
+    """Read one JSON-RPC message (Content-Length or newline-delimited)."""
+    global _use_content_length
+    line = sys.stdin.buffer.readline()
+    if not line:
+        return None
+    stripped = line.strip()
+    if stripped.startswith(b"{"):
+        _use_content_length = False
+        return json.loads(stripped.decode("utf-8"))
+
+    # Content-Length framing
+    _use_content_length = True
+    headers = line
+    while True:
+        more = sys.stdin.buffer.readline()
+        if not more:
+            return None
+        headers += more
+        if more in (b"\r\n", b"\n"):
+            break
+        if len(headers) > 65536:
+            raise ValueError("headers too large")
+
+    length = None
+    for h in headers.decode("ascii", "replace").split("\r\n"):
+        if h.lower().startswith("content-length:"):
+            length = int(h.split(":", 1)[1].strip())
+    if length is None:
+        raise ValueError("missing Content-Length")
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8"))
+
+
+def handle(msg: dict) -> dict | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": SERVER_INFO}
+    if method == "notifications/initialized" or method == "notifications/cancelled":
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            args = {}
+        if name == "quick_export":
+            # Accept camelCase aliases from some clients
+            normalized = {
+                "input_path": args.get("input_path") or args.get("inputPath"),
+                "output_dir": args.get("output_dir") or args.get("outputDir"),
+                "preset": args.get("preset"),
+                "fps": args.get("fps"),
+                "crf": args.get("crf"),
+            }
+            result = quick_export(**normalized)
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
                     "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
                     "isError": not result.get("ok", False),
+                    "structuredContent": result,
+                },
+            }
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": f"unknown tool: {name}"}],
+                "isError": True,
+            },
+        }
+    if msg_id is not None:
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32601, "message": f"method not found: {method}"},
+        }
+    return None
+
+
+def main() -> None:
+    while True:
+        try:
+            msg = read_message()
+        except Exception as e:  # noqa: BLE001
+            eprint(f"mcp read error: {e}")
+            break
+        if msg is None:
+            break
+        if not isinstance(msg, dict):
+            continue
+        try:
+            resp = handle(msg)
+            if resp is not None:
+                write_message(resp)
+        except Exception as e:  # noqa: BLE001
+            eprint(f"mcp handle error: {e}")
+            if msg.get("id") is not None:
+                write_message({
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "error": {"code": -32000, "message": str(e)},
                 })
-            else:
-                respond(msg_id, {
-                    "content": [{"type": "text", "text": f"unknown tool: {name}"}],
-                    "isError": True,
-                })
-        elif msg_id is not None:
-            respond(msg_id, {"error": {"code": -32601, "message": "method not found"}})
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ import './i18n.js';
 import type { ApiActionRequest } from '../common/types.js';
 import * as ffmpeg from './ffmpeg.js';
 import { downloadMediaUrl } from './ffmpeg.js';
-import { QUICK_EXPORT_PRESETS, resolveQuickExportPreset, runQuickExport } from './quickExport.js';
+import { QUICK_EXPORT_PRESETS, resolveQuickExportPreset, runQuickExport, parseOptionalNumber } from './quickExport.js';
 import * as compatPlayer from './compatPlayer.js';
 import { hasDisabledNetworking, setDisableNetworking } from './networking.js';
 
@@ -473,59 +473,67 @@ async function init() {
       }
     }
 
-    // ── Auto-export: encode presets run directly in the main process (no GUI window) ──
+    // ── Auto-export: all presets run directly in the main process (no GUI) ──
+    // copy + encode both go through runQuickExport so AI/CLI/MCP never depend
+    // on the hidden-window renderer pipeline (which is flaky under automation).
     if (autoExportMode) {
-      const preset = resolveQuickExportPreset(argv['preset'] != null ? String(argv['preset']) : undefined);
+      const presetName = argv['preset'] != null ? String(argv['preset']) : 'copy';
+      const preset = resolveQuickExportPreset(presetName);
       if (preset == null) {
+        logger.error('Unknown --preset', presetName, 'available:', Object.keys(QUICK_EXPORT_PRESETS).join(', '));
         sendOsNotification({ title: appName, body: `Unknown --preset. Available: ${Object.keys(QUICK_EXPORT_PRESETS).join(', ')}` });
         app.exit(1);
         return;
       }
 
-      const fpsOverride = argv['fps'] != null ? Number(argv['fps']) : undefined;
-      const crfOverride = argv['crf'] != null ? Number(argv['crf']) : undefined;
-      if ((fpsOverride != null && !Number.isFinite(fpsOverride)) || (crfOverride != null && !Number.isFinite(crfOverride))) {
+      const fpsOverride = parseOptionalNumber(argv['fps']);
+      const crfOverride = parseOptionalNumber(argv['crf']);
+      if ((argv['fps'] != null && fpsOverride == null) || (argv['crf'] != null && crfOverride == null)) {
         logger.error('--fps/--crf must be numbers');
         sendOsNotification({ title: appName, body: '--fps/--crf must be numbers' });
         app.exit(1);
         return;
       }
-
-      if (preset.mode === 'encode') {
-        const inputPath = filesToOpen[0]!;
-        try {
-          await access(inputPath);
-        } catch {
-          logger.error('input file not readable', inputPath);
-          sendOsNotification({ title: appName, body: `Cannot read input file: ${inputPath}` });
-          app.exit(1);
-          return;
-        }
-
-        const outDir = argv['exportDir'] != null ? String(argv['exportDir']) : dirname(inputPath);
-        let done = false;
-        // Watchdog: give up if the encode takes longer than 10 minutes
-        timers.setTimeout(10 * 60 * 1000).then(() => {
-          if (done) return;
-          logger.error('preset export timed out');
-          sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
-          app.exit(1);
-        });
-
-        try {
-          const outPath = await runQuickExport(inputPath, outDir, preset, fpsOverride, crfOverride);
-          done = true;
-          logger.info('preset export complete', outPath);
-          sendOsNotification({ title: appName, body: `${i18n.t('Export finished')}: ${outPath}` });
-          timers.setTimeout(1500).then(() => app.exit(0));
-        } catch (err) {
-          done = true;
-          logger.error('preset export failed', err);
-          sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
-          timers.setTimeout(1500).then(() => app.exit(1));
-        }
-        return; // no window needed for preset exports
+      if (preset.mode === 'copy' && (fpsOverride != null || crfOverride != null)) {
+        logger.error('--fps/--crf require an encode preset (e.g. --preset h264-24fps)');
+        sendOsNotification({ title: appName, body: '--fps/--crf require an encode preset (e.g. h264-24fps)' });
+        app.exit(1);
+        return;
       }
+
+      const inputPath = filesToOpen[0]!;
+      try {
+        await access(inputPath);
+      } catch {
+        logger.error('input file not readable', inputPath);
+        sendOsNotification({ title: appName, body: `Cannot read input file: ${inputPath}` });
+        app.exit(1);
+        return;
+      }
+
+      const outDir = argv['exportDir'] != null ? String(argv['exportDir']) : dirname(inputPath);
+      let done = false;
+      // Watchdog for long encodes / big files
+      timers.setTimeout(60 * 60 * 1000).then(() => {
+        if (done) return;
+        logger.error('auto-export timed out');
+        sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+        app.exit(1);
+      });
+
+      try {
+        const outPath = await runQuickExport(inputPath, outDir, preset, fpsOverride, crfOverride);
+        done = true;
+        logger.info('auto-export complete', outPath);
+        sendOsNotification({ title: appName, body: `${i18n.t('Export finished')}: ${outPath}` });
+        timers.setTimeout(1500).then(() => app.exit(0));
+      } catch (err) {
+        done = true;
+        logger.error('auto-export failed', err);
+        sendOsNotification({ title: appName, body: i18n.t('Failed to export') });
+        timers.setTimeout(1500).then(() => app.exit(1));
+      }
+      return; // no window needed for auto-export
     }
     const { settingsJson } = argv;
 

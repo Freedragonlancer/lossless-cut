@@ -8,7 +8,7 @@ import { access, mkdir } from 'node:fs/promises';
 import { homepageUrl } from '../common/constants.js';
 import logger from './logger.js';
 import { isRequestAllowed } from './httpServerUtil.js';
-import { QUICK_EXPORT_PRESETS, resolveQuickExportPreset, runQuickExport } from './quickExport.js';
+import { QUICK_EXPORT_PRESETS, resolveQuickExportPreset, runQuickExport, parseOptionalNumber } from './quickExport.js';
 import type { AppEvent } from './index.js';
 
 
@@ -73,8 +73,16 @@ export default ({ port, onKeyboardAction, onAwaitAppEvent }: {
     };
     const { inputPath, outputDir, preset, fps, crf } = body;
 
-    if (typeof inputPath !== 'string' || inputPath.length === 0) {
+    if (typeof inputPath !== 'string' || inputPath.trim().length === 0) {
       res.status(400).json({ ok: false, error: 'inputPath (string) is required' });
+      return;
+    }
+    if (outputDir != null && typeof outputDir !== 'string') {
+      res.status(400).json({ ok: false, error: 'outputDir must be a string when provided' });
+      return;
+    }
+    if (preset != null && typeof preset !== 'string') {
+      res.status(400).json({ ok: false, error: 'preset must be a string when provided' });
       return;
     }
     const resolvedPreset = resolveQuickExportPreset(typeof preset === 'string' ? preset : undefined);
@@ -82,9 +90,17 @@ export default ({ port, onKeyboardAction, onAwaitAppEvent }: {
       res.status(400).json({ ok: false, error: `Unknown preset. Available: ${Object.keys(QUICK_EXPORT_PRESETS).join(', ')}` });
       return;
     }
-    const outDir = typeof outputDir === 'string' && outputDir.length > 0 ? outputDir : dirname(inputPath);
-    const fpsOverride = typeof fps === 'number' && Number.isFinite(fps) ? fps : undefined;
-    const crfOverride = typeof crf === 'number' && Number.isFinite(crf) ? crf : undefined;
+    const outDir = typeof outputDir === 'string' && outputDir.trim().length > 0 ? outputDir : dirname(inputPath);
+    const fpsOverride = parseOptionalNumber(fps);
+    const crfOverride = parseOptionalNumber(crf);
+    if ((fps != null && fps !== '' && fpsOverride == null) || (crf != null && crf !== '' && crfOverride == null)) {
+      res.status(400).json({ ok: false, error: 'fps/crf must be finite numbers when provided' });
+      return;
+    }
+    if (resolvedPreset.mode === 'copy' && (fpsOverride != null || crfOverride != null)) {
+      res.status(400).json({ ok: false, error: 'fps/crf require an encode preset (e.g. h264-24fps), not copy' });
+      return;
+    }
 
     try {
       await access(inputPath);
